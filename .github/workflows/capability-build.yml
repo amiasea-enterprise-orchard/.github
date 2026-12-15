@@ -256,7 +256,7 @@ jobs:
             fi
 
             echo "Running tests for $proj..."
-            dotnet test "$proj" --configuration Debug --no-build
+            dotnet test "$proj" --configuration Debug --no-build --logger "console;verbosity=normal"
           done
 
       - name: Reclaim workspace ownership and re-restore after container tests
