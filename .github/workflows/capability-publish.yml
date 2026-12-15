@@ -1,107 +1,138 @@
-name: Capability CI/CD
+name: Publish Capability
 
 on:
-  pull_request:
-    branches:
-      - main
-      - development
-  push:
-    branches:
-      - development
-    tags:
-      - "v*"
+  workflow_call:
+    inputs:
+      codeartifact_nuget_url:
+        description: CodeArtifact NuGet endpoint for this repository
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
-
-concurrency:
-  group: capability-${{ github.repository }}-${{ github.ref }}
-  cancel-in-progress: false
+  id-token: write
+  packages: write
 
 jobs:
-  validate-tag:
-    if: startsWith(github.ref, 'refs/tags/')
+  publish:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    outputs:
-      version: ${{ steps.validate.outputs.version }}
 
     steps:
-      - name: Checkout repository history
-        uses: actions/checkout@v7.0.1
+      - name: Download NuGet packages
+        uses: actions/download-artifact@v8.0.2
         with:
-          fetch-depth: 0
+          name: nuget-packages
+          path: artifacts
 
-      - name: Validate SemVer tag and main ancestry
-        id: validate
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6.0.0
+        with:
+          dotnet-version: 11.0.x
+          dotnet-quality: preview
+
+      # --- GitHub Packages Publish (via Azure Key Vault) ---
+      - name: Sign in to Azure via OIDC
+        if: vars.USE_GITHUB_PACKAGES == 'true'
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_ORCHARD_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_INSTITUTIVE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_INSTITUTIVE_SUBSCRIPTION_ID }}
+
+      - name: Publish packages to GitHub Packages
+        if: vars.USE_GITHUB_PACKAGES == 'true'
+        env:
+          KEY_VAULT_NAME: ${{ vars.INSTITUTIVE_KEY_VAULT_NAME }}
+          KEY_VAULT_URI: ${{ vars.INSTITUTIVE_KEY_VAULT_URI }}
+          PAT_VERSIONLESS_ID: ${{ vars.AMIASEA_GITHUB_PAT_VERSIONLESS_ID }}
+          GH_PACKAGES_URL: https://nuget.pkg.github.com/${{ github.repository_owner }}/index.json
         shell: bash
         run: |
           set -euo pipefail
 
-          TAG="$GITHUB_REF_NAME"
-          SEMVER='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          shopt -s nullglob
+          packages=(artifacts/*.nupkg)
 
-          if [[ ! "$TAG" =~ $SEMVER ]]; then
-            echo "::error::Tag '$TAG' is not a valid v-prefixed SemVer tag."
+          if (( ${#packages[@]} == 0 )); then
+            echo "::error::No NuGet packages were downloaded."
             exit 1
           fi
 
-          git fetch origin main
+          if [[ "$PAT_VERSIONLESS_ID" == https://* ]]; then
+            GH_PAT=$(az keyvault secret show --id "$PAT_VERSIONLESS_ID" --query value -o tsv)
+          else
+            GH_PAT=$(az keyvault secret show --vault-name "$KEY_VAULT_NAME" --name "$PAT_VERSIONLESS_ID" --query value -o tsv)
+          fi
 
-          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
-            echo "::error::Tag '$TAG' does not point to a commit reachable from main."
+          if [[ -z "$GH_PAT" ]]; then
+            echo "::error::Failed to retrieve GitHub PAT from Key Vault (${KEY_VAULT_URI})."
             exit 1
           fi
 
-          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "::add-mask::$GH_PAT"
 
-  build-pr:
-    if: github.event_name == 'pull_request'
-    permissions:
-      contents: read
-      id-token: write
-      packages: read
-    uses: amiasea-enterprise-orchard/.github/.github/workflows/capability-build.yml@main
-    with:
-      package-version: ${{ format('0.0.0-pr.{0}', github.run_number) }}
-      restore-role-arn: ${{ vars.ENTERPRISE_RESTORER_PULL_REQUEST_ROLE_ARN }}
-      codeartifact-nuget-url: ${{ vars.AWS_CODEARTIFACT_ENTERPRISE_NUGET_REPOSITORY_URL }}
+          dotnet nuget push "${packages[@]}" \
+            --source "$GH_PACKAGES_URL" \
+            --api-key "$GH_PAT" \
+            --skip-duplicate
 
-  build-development:
-    if: github.ref == 'refs/heads/development'
-    permissions:
-      contents: read
-      id-token: write
-      packages: read
-    uses: amiasea-enterprise-orchard/.github/.github/workflows/capability-build.yml@main
-    with:
-      package-version: ${{ format('0.0.0-development.{0}', github.run_number) }}
-      restore-role-arn: ${{ vars.ENTERPRISE_RESTORER_BRANCH_ROLE_ARN }}
-      codeartifact-nuget-url: ${{ vars.AWS_CODEARTIFACT_ENTERPRISE_NUGET_REPOSITORY_URL }}
+      # --- AWS CodeArtifact Publish ---
+      - name: Validate CodeArtifact endpoint
+        if: vars.USE_GITHUB_PACKAGES != 'true'
+        id: repository
+        env:
+          NUGET_URL: ${{ inputs.codeartifact_nuget_url }}
+        shell: bash
+        run: |
+          set -euo pipefail
 
-  build-release:
-    if: startsWith(github.ref, 'refs/tags/') && needs.validate-tag.result == 'success'
-    needs: validate-tag
-    permissions:
-      contents: read
-      id-token: write
-      packages: read
-    uses: amiasea-enterprise-orchard/.github/.github/workflows/capability-build.yml@main
-    with:
-      package-version: ${{ needs.validate-tag.outputs.version }}
-      restore-role-arn: ${{ vars.ENTERPRISE_RESTORER_TAG_ROLE_ARN }}
-      codeartifact-nuget-url: ${{ vars.AWS_CODEARTIFACT_ENTERPRISE_NUGET_REPOSITORY_URL }}
+          if [[ ! "$NUGET_URL" =~ ^https://[^/]+/nuget/([a-z0-9][a-z0-9-]*)/v3/index\.json$ ]]; then
+            echo "::error::Invalid CodeArtifact NuGet endpoint. Received: '${NUGET_URL}'"
+            exit 1
+          fi
 
-  publish:
-    if: startsWith(github.ref, 'refs/tags/') && needs.validate-tag.result == 'success'
-    needs:
-      - validate-tag
-      - build-release
-    permissions:
-      contents: read
-      id-token: write
-      packages: write
-    uses: amiasea-enterprise-orchard/.github/.github/workflows/capability-publish.yml@main
-    with:
-      codeartifact_nuget_url: ${{ vars.AWS_CODEARTIFACT_ENTERPRISE_NUGET_REPOSITORY_URL }}
+          echo "name=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials through OIDC
+        if: vars.USE_GITHUB_PACKAGES != 'true'
+        uses: aws-actions/configure-aws-credentials@v6.3.0
+        with:
+          role-to-assume: ${{ vars.ENTERPRISE_PUBLISHER_TAG_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+
+      - name: Configure CodeArtifact NuGet source
+        if: vars.USE_GITHUB_PACKAGES != 'true'
+        env:
+          REPOSITORY: ${{ steps.repository.outputs.name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          aws codeartifact login \
+            --tool dotnet \
+            --domain "${{ vars.AWS_CODEARTIFACT_DOMAIN }}" \
+            --domain-owner "${{ vars.AWS_ACCOUNT_ID }}" \
+            --repository "$REPOSITORY" \
+            --region "${{ vars.AWS_REGION }}"
+
+      - name: Publish packages to CodeArtifact
+        if: vars.USE_GITHUB_PACKAGES != 'true'
+        env:
+          NUGET_URL: ${{ inputs.codeartifact_nuget_url }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          shopt -s nullglob
+          packages=(artifacts/*.nupkg)
+
+          if (( ${#packages[@]} == 0 )); then
+            echo "::error::No NuGet packages were downloaded."
+            exit 1
+          fi
+
+          dotnet nuget push "${packages[@]}" \
+            --source "$NUGET_URL" \
+            --skip-duplicate
