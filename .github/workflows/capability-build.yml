@@ -53,6 +53,7 @@ jobs:
           capability_name = ""
           test_projects = []
           pack_projects = []
+          migration_projects = []
           publish_roles = {"api", "ui", "migration", "data", "operation", "contract", "client"}
 
           for folder in root.findall(".//Folder"):
@@ -74,12 +75,15 @@ jobs:
                   normalized = path.replace("\\", "/")
                   if role == "test":
                       test_projects.append(normalized)
+                  if role == "migration":
+                      migration_projects.append(normalized)
                   if role in publish_roles:
                       pack_projects.append(normalized)
 
           print(f"capability_name={capability_name}")
           print(f"test_projects={' '.join(test_projects)}")
           print(f"pack_projects={' '.join(pack_projects)}")
+          print(f"migration_projects={' '.join(migration_projects)}")
           PY
 
       - name: Configure capability environment variables
@@ -227,6 +231,17 @@ jobs:
             --repository "$REPOSITORY" \
             --region "${{ vars.AWS_REGION }}"
 
+      - name: Install dotnet-ef
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool_path="$RUNNER_TEMP/dotnet-tools"
+          mkdir -p "$tool_path"
+          dotnet tool install dotnet-ef \
+            --tool-path "$tool_path" \
+            --version 11.0.1
+          echo "$tool_path" >> "$GITHUB_PATH"
+
       # --- Restore, Test (Debug), Reclaim Ownership, Build (Release), Pack ---
       - name: Restore solution
         run: dotnet restore capability.slnx
@@ -272,27 +287,134 @@ jobs:
             --configuration Release \
             --no-restore
 
+      - name: Build migration bundles
+        if: steps.meta.outputs.migration_projects != ''
+        env:
+          MIGRATION_PROJECTS: ${{ steps.meta.outputs.migration_projects }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          read -ra projects <<< "$MIGRATION_PROJECTS"
+          bundle_root="$GITHUB_WORKSPACE/artifacts/migration-bundles"
+          mkdir -p "$bundle_root"
+
+          for proj in "${projects[@]}"; do
+            project_name="$(basename "$proj" .csproj)"
+            bundle_dir="$bundle_root/$project_name"
+            mkdir -p "$bundle_dir"
+
+            contexts_output="$RUNNER_TEMP/${project_name}-contexts-output.txt"
+            contexts_json="$RUNNER_TEMP/${project_name}-contexts.json"
+            dotnet ef dbcontext list \
+              --project "$proj" \
+              --configuration Release \
+              --no-build \
+              --json > "$contexts_output"
+
+            python3 - "$contexts_output" "$contexts_json" <<'PY'
+          import json
+          import re
+          import sys
+
+          output_path, json_path = sys.argv[1:]
+          text = open(output_path, encoding="utf-8").read()
+          match = re.search(r"(?m)^\s*\[", text)
+          if match is None:
+              raise SystemExit(f"No DbContext JSON found in {output_path}.")
+
+          contexts, _ = json.JSONDecoder().raw_decode(text[match.start():])
+          if not isinstance(contexts, list):
+              raise SystemExit("EF Core returned an invalid DbContext list.")
+          with open(json_path, "w", encoding="utf-8") as output:
+              json.dump(contexts, output)
+          PY
+
+            context_count=0
+            while IFS=$'\t' read -r full_name context_name; do
+              [[ -n "$full_name" && -n "$context_name" ]] || continue
+
+              context_slug="$(printf '%s' "$full_name" | tr -c 'A-Za-z0-9._-' '-')"
+              bundle_path="$bundle_dir/${project_name}-${context_slug}.bundle"
+
+              dotnet ef migrations has-pending-model-changes \
+                --project "$proj" \
+                --context "$full_name" \
+                --configuration Release \
+                --no-build
+
+              dotnet ef migrations bundle \
+                --project "$proj" \
+                --context "$full_name" \
+                --output "$bundle_path" \
+                --configuration Release \
+                --no-build \
+                --self-contained \
+                --target-runtime linux-x64
+
+              test -s "$bundle_path"
+              chmod +x "$bundle_path"
+              context_count=$((context_count + 1))
+              echo "Created migration bundle: $bundle_path"
+            done < <(python3 - "$contexts_json" <<'PY'
+          import json
+          import sys
+
+          contexts = json.load(open(sys.argv[1], encoding="utf-8"))
+          for context in contexts:
+              print(f"{context['fullName']}\t{context['name']}")
+          PY
+            )
+
+            if (( context_count == 0 )); then
+              echo "::error::No DbContext types found in $proj."
+              exit 1
+            fi
+
+            rm -f "$contexts_output" "$contexts_json"
+          done
+
       - name: Pack publishable projects (api, ui, migration, data, operation, contract, client)
         env:
           PACK_PROJECTS: ${{ steps.meta.outputs.pack_projects }}
+          MIGRATION_PROJECTS: ${{ steps.meta.outputs.migration_projects }}
           PACKAGE_VERSION: ${{ inputs.package-version }}
         shell: bash
         run: |
           set -euo pipefail
 
           read -ra projects <<< "$PACK_PROJECTS"
+          read -ra migration_projects <<< "$MIGRATION_PROJECTS"
           if (( ${#projects[@]} == 0 )); then
             echo "::error::No publishable projects (api, ui, migration, data, operation, contract, client) found in capability.slnx."
             exit 1
           fi
 
           for proj in "${projects[@]}"; do
+            pack_args=(
+              --configuration Release
+              --no-build
+              --output artifacts
+              "-p:PackageVersion=$PACKAGE_VERSION"
+            )
+
+            for migration_proj in "${migration_projects[@]}"; do
+              if [[ "$proj" == "$migration_proj" ]]; then
+                project_name="$(basename "$proj" .csproj)"
+                bundle_dir="$GITHUB_WORKSPACE/artifacts/migration-bundles/$project_name"
+                shopt -s nullglob
+                bundles=("$bundle_dir"/*.bundle)
+                if (( ${#bundles[@]} == 0 )); then
+                  echo "::error::No generated migration bundles found for $proj."
+                  exit 1
+                fi
+                pack_args+=("-p:MigrationBundlesPath=$bundle_dir")
+                break
+              fi
+            done
+
             echo "Packing $proj ($PACKAGE_VERSION)..."
-            dotnet pack "$proj" \
-              --configuration Release \
-              --no-build \
-              --output artifacts \
-              -p:PackageVersion="$PACKAGE_VERSION"
+            dotnet pack "$proj" "${pack_args[@]}"
           done
 
       - name: Upload NuGet packages
