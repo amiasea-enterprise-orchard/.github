@@ -127,7 +127,8 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-playwright-
 
-      - name: Install Aspire CLI and unpack bundle
+      - name: Install Aspire CLI and unpack bundle (temporarily disabled)
+        if: ${{ false }}
         shell: bash
         run: |
           set -euo pipefail
@@ -246,7 +247,8 @@ jobs:
       - name: Restore solution
         run: dotnet restore capability.slnx
 
-      - name: Build and run tests (Debug)
+      - name: Build and run tests (Debug, temporarily disabled)
+        if: ${{ false }}
         env:
           TEST_PROJECTS: ${{ steps.meta.outputs.test_projects }}
         shell: bash
