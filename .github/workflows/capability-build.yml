@@ -53,7 +53,7 @@ jobs:
           capability_name = ""
           test_projects = []
           pack_projects = []
-          publish_roles = {"api", "ui", "test", "migration"}
+          publish_roles = {"api", "ui", "data", "migration"}
 
           for folder in root.findall(".//Folder"):
               raw_name = (folder.attrib.get("Name") or "").strip("/")
@@ -272,7 +272,7 @@ jobs:
             --configuration Release \
             --no-restore
 
-      - name: Pack publishable projects (api, ui, test, migration)
+      - name: Pack publishable projects (api, ui, data, migration)
         env:
           PACK_PROJECTS: ${{ steps.meta.outputs.pack_projects }}
           PACKAGE_VERSION: ${{ inputs.package-version }}
@@ -282,7 +282,7 @@ jobs:
 
           read -ra projects <<< "$PACK_PROJECTS"
           if (( ${#projects[@]} == 0 )); then
-            echo "::error::No publishable projects (api, ui, test, migration) found in capability.slnx."
+            echo "::error::No publishable projects (api, ui, data, migration) found in capability.slnx."
             exit 1
           fi
 
